@@ -1,0 +1,30 @@
+# skye-weather-website
+
+> Zero-backend spatial weather, Doppler radar, and air-quality dashboard built in standalone HTML5, Tailwind CSS, Leaflet 1.9.4, and Chart.js 4.4.1. Uses Open-Meteo, RainViewer, Esri ArcGIS tiles, BigDataCloud, and GeoJS with client-side geolocation fallbacks and optional Google Air Quality BYOK.
+
+## Core Architecture & Logic
+- **Client-Side Telemetry Engine:** `detectLocation()` resolves coordinates via `navigator.geolocation` with IP geolocation (`get.geojs.io`) and reverse geocoding (`api.bigdatacloud.net`) fallback, then `fetchAllWeather()` loads Open-Meteo hourly/10-day forecast + CAMS AQI (plus optional `airquality.googleapis.com` via `SkyeState.apiKey` in `localStorage`) and falls back to `buildFallbackTelemetry()` if offline.
+- **Atmospheric & Interactive Visualization:** `initLivingSkyCanvas()` and `updateSkyAtmosphere()` animate sky phase gradients, lightning bolts, and precipitation overlays, while `render24HourSection()` (Chart.js 4.4.1), `render10DayForecast()`, and `initRadarMap()` / `renderRadarFrame()` render Esri + RainViewer radar playback and Web Speech (`speakWeather()`) + ambient audio (`toggleAmbientSound()`).
+
+## Key Files Index
+- [index.html](index.html): Complete self-contained application including spatial glass UI, Tailwind CDN setup, `detectLocation()`, `reverseGeocode()`, `fetchAllWeather()`, `buildFallbackTelemetry()`, `initLivingSkyCanvas()`, `updateSkyAtmosphere()`, `renderEverything()`, `render24HourSection()`, `render10DayForecast()`, `renderAirQualityCard()`, `initRadarMap()`, `renderRadarFrame()`, `toggleRadarPlayback()`, `setMapBaseStyle()`, `speakWeather()`, `toggleAmbientSound()`, `saveApiKey()`, and `exportWeatherJSON()`.
+- [vercel.json](vercel.json): Edge HTTP security headers configuring `Content-Security-Policy` for Esri/RainViewer/Open-Meteo/BigDataCloud (`api-bdc.io`)/GeoJS/Google AQI endpoints, `Strict-Transport-Security`, `X-Frame-Options: DENY`, and `Permissions-Policy` (`geolocation=(self)`).
+
+## Exact Setup & Execution Commands
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/smukulsaini369090-hub/skye-weather-website.git
+cd skye-weather-website
+npx serve .
+# Or without Node.js:
+python -m http.server 8080
+```
+
+```bash
+# Linux / macOS (Bash / Zsh)
+git clone https://github.com/smukulsaini369090-hub/skye-weather-website.git
+cd skye-weather-website
+npx serve .
+# Or without Node.js:
+python3 -m http.server 8080
+```
