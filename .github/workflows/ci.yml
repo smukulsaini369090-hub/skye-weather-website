@@ -1,0 +1,201 @@
+name: Static Site CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: HTML, Local Assets, Security Headers & Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate HTML metadata, local assets, and vercel.json CSP headers
+        shell: python
+        run: |
+          import json, os, sys
+          from html.parser import HTMLParser
+          from urllib.parse import urlparse
+
+          errors = []
+          with open("index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          class Checker(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.lang = None
+                  self.has_title = False
+                  self.in_title = False
+                  self.title_text = []
+                  self.has_viewport = False
+                  self.local_refs = []
+                  self.imgs_missing_alt = 0
+
+              def handle_starttag(self, tag, attrs):
+                  ad = dict(attrs)
+                  if tag == "html":
+                      self.lang = ad.get("lang")
+                  elif tag == "title":
+                      self.in_title = True
+                  elif tag == "meta" and (ad.get("name") or "").lower() == "viewport":
+                      self.has_viewport = True
+                  elif tag == "img":
+                      if "alt" not in ad:
+                          self.imgs_missing_alt += 1
+                      src = ad.get("src") or ""
+                      if src and not src.startswith(("http://", "https://", "data:", "blob:")):
+                          self.local_refs.append(src)
+                  elif tag in ("link", "script"):
+                      ref = ad.get("href") if tag == "link" else ad.get("src")
+                      if ref and not ref.startswith(("http://", "https://", "data:", "blob:", "//", "#")):
+                          self.local_refs.append(ref)
+
+              def handle_endtag(self, tag):
+                  if tag == "title":
+                      self.in_title = False
+                      if "".join(self.title_text).strip():
+                          self.has_title = True
+
+              def handle_data(self, data):
+                  if self.in_title:
+                      self.title_text.append(data)
+
+          c = Checker()
+          c.feed(html)
+          if not c.lang:
+              errors.append("index.html: missing <html lang=...>")
+          if not c.has_title:
+              errors.append("index.html: missing non-empty <title>")
+          if not c.has_viewport:
+              errors.append("index.html: missing <meta name='viewport'>")
+          if c.imgs_missing_alt:
+              errors.append(f"index.html: {c.imgs_missing_alt} <img> tag(s) missing alt attribute")
+
+          for ref in sorted(set(c.local_refs)):
+              clean = urlparse(ref).path.lstrip("/")
+              if clean and not os.path.exists(clean):
+                  errors.append(f"index.html: broken local asset reference '{ref}'")
+
+          if not os.path.exists("vercel.json"):
+              errors.append("Missing vercel.json")
+          else:
+              with open("vercel.json", "r", encoding="utf-8") as f:
+                  vcfg = json.load(f)
+              hdrs = {}
+              for rule in vcfg.get("headers", []):
+                  for h in rule.get("headers", []):
+                      hdrs[h["key"].lower()] = h["value"]
+              required = [
+                  "content-security-policy",
+                  "strict-transport-security",
+                  "x-content-type-options",
+                  "x-frame-options",
+                  "referrer-policy",
+                  "permissions-policy",
+              ]
+              for key in required:
+                  if key not in hdrs:
+                      errors.append(f"vercel.json: missing security header '{key}'")
+              csp = hdrs.get("content-security-policy", "")
+              if "frame-ancestors 'none'" not in csp:
+                  errors.append("vercel.json: CSP missing frame-ancestors 'none'")
+              if "object-src 'none'" not in csp:
+                  errors.append("vercel.json: CSP missing object-src 'none'")
+              if hdrs.get("x-content-type-options", "").lower() != "nosniff":
+                  errors.append("vercel.json: X-Content-Type-Options must be nosniff")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"OK: HTML metadata valid, {len(set(c.local_refs))} local asset(s) verified, 6 security headers enforced.")
+
+      - name: Check external links (report-only for bot-blocked CDNs)
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --timeout 15 --max-retries 1 --accept 200..=299,301..=308,403,429 index.html README.md
+          fail: false
+
+      - name: Accessibility & Runtime Smoke Test (Playwright + Axe)
+        run: |
+          mkdir -p /tmp/pw-ci && cd /tmp/pw-ci
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright @axe-core/playwright >/dev/null 2>&1
+          npx playwright install --with-deps chromium
+          GITHUB_WORKSPACE="$GITHUB_WORKSPACE" node <<'EOF'
+          const http = require("node:http");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { chromium } = require("playwright");
+          const AxeBuilder = require("@axe-core/playwright").default;
+
+          const root = process.env.GITHUB_WORKSPACE;
+          const mime = {
+            ".html": "text/html; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+            ".css": "text/css",
+            ".js": "application/javascript",
+            ".txt": "text/plain; charset=utf-8",
+          };
+          const server = http.createServer((req, res) => {
+            const urlPath = (req.url || "/").split("?")[0];
+            const target = path.join(root, urlPath === "/" ? "index.html" : urlPath);
+            if (!target.startsWith(root) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+              res.writeHead(404); res.end("Not found"); return;
+            }
+            res.writeHead(200, { "Content-Type": mime[path.extname(target)] || "application/octet-stream" });
+            fs.createReadStream(target).pipe(res);
+          });
+
+          (async () => {
+            await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const { port } = server.address();
+            const browser = await chromium.launch();
+            const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+            const pageErrors = [];
+            page.on("pageerror", (err) => pageErrors.push(err.message));
+            await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded", timeout: 30000 });
+            await page.waitForTimeout(1500);
+            const a11y = await new AxeBuilder({ page }).analyze();
+            const critical = a11y.violations.filter((v) => v.impact === "critical");
+            console.log(`Axe violations: total=${a11y.violations.length} critical=${critical.length}`);
+            for (const v of a11y.violations) {
+              console.log(`  [${v.impact}] ${v.id}: ${v.help} (${v.nodes.length} nodes)`);
+            }
+            await browser.close();
+            server.close();
+            if (pageErrors.length > 0) {
+              console.error("Page errors:", pageErrors);
+              process.exit(1);
+            }
+            if (critical.length > 0) {
+              console.error("Critical Axe violations detected.");
+              process.exit(1);
+            }
+          })();
+          EOF
+
+      - name: Secret scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
